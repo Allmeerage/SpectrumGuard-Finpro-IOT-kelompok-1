@@ -1,0 +1,16 @@
+# Local secrets (never commit real credentials)
+**/secrets.h
+
+# Arduino / PlatformIO build outputs
+*.bin
+*.elf
+*.map
+*.hex
+build/
+.pio/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
