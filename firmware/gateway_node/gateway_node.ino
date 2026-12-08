@@ -53,6 +53,15 @@ struct RuntimeConfig {
   uint8_t alertThresholdPct;
   bool    remoteSleepRequested;
   bool    scanningPaused;
+  bool    blynkSyncPending;
+};
+
+RuntimeConfig gConfig = {
+  SCAN_MODE_FULL_24GHZ,
+  DEFAULT_ALERT_THRESHOLD,
+  false,
+  false,
+  false
 };
 
 struct RoomSnapshot {
@@ -61,13 +70,6 @@ struct RoomSnapshot {
   bool     room1Valid;
   bool     room2Valid;
   uint32_t room2LastSeenMs;
-};
-
-RuntimeConfig gConfig = {
-  SCAN_MODE_FULL_24GHZ,
-  DEFAULT_ALERT_THRESHOLD,
-  false,
-  false
 };
 
 RoomSnapshot gState = {};
@@ -84,20 +86,21 @@ RuntimeConfig getConfigSnapshot() {
   return copy;
 }
 
-void setScanMode(uint8_t mode) {
+void setScanMode(uint8_t mode, bool syncToBlynk = true) {
   if (mode > SCAN_MODE_BLE_ONLY) mode = SCAN_MODE_FULL_24GHZ;
   if (configMutex && xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     gConfig.scanMode = mode;
+    if (syncToBlynk) gConfig.blynkSyncPending = true;
     xSemaphoreGive(configMutex);
   }
   Serial.printf("[CFG] Scan mode set to %u\n", mode);
 }
-
-void setAlertThreshold(uint8_t thr) {
+void setAlertThreshold(uint8_t thr, bool syncToBlynk = true) {
   if (thr < 10) thr = 10;
   if (thr > 90) thr = 90;
   if (configMutex && xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     gConfig.alertThresholdPct = thr;
+    if (syncToBlynk) gConfig.blynkSyncPending = true;
     xSemaphoreGive(configMutex);
   }
   Serial.printf("[CFG] Alert threshold set to %u%%\n", thr);
@@ -135,8 +138,7 @@ void enterGatewayDeepSleep(bool enableTimerFallback) {
   radio.stopListening();
   radio.powerDown();
 
-  // Gracefully disconnect network stacks
-  if (mqttClient.connected()) mqttClient.disconnect();
+  // Stop Wi-Fi cleanly at driver level (avoid touching lwIP sockets from Core 1)
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
 
@@ -224,13 +226,10 @@ void initBLE() {
 // Modul 9: Blynk Virtual Pin Handlers
 // ============================================================================
 BLYNK_WRITE(VPIN_SCAN_MODE) {
-  int val = param.asInt();
-  setScanMode(static_cast<uint8_t>(val));
+  setScanMode(static_cast<uint8_t>(param.asInt()), false);
 }
-
 BLYNK_WRITE(VPIN_ALERT_THRESHOLD) {
-  int val = param.asInt();
-  setAlertThreshold(static_cast<uint8_t>(val));
+  setAlertThreshold(static_cast<uint8_t>(param.asInt()), false);
 }
 
 BLYNK_WRITE(VPIN_REMOTE_SLEEP) {
@@ -330,6 +329,8 @@ void initHttpServer() {
 // ============================================================================
 void configureRadioForTelemetryRx() {
   radio.stopListening();
+  radio.flush_rx();
+  radio.flush_tx();
   radio.setAutoAck(true);
   radio.setDataRate(RF24_1MBPS);
   radio.setPALevel(RF24_PA_LOW);
@@ -539,6 +540,24 @@ void networkBlynkTask(void *pvParameters) {
       httpServer.handleClient();
       if (Blynk.connected()) {
         Blynk.run();
+
+        // Safely sync local button / BLE / MQTT config changes to Blynk from Core 0
+        bool needSync = false;
+        uint8_t syncMode = 0;
+        uint8_t syncThr  = DEFAULT_ALERT_THRESHOLD;
+        if (configMutex && xSemaphoreTake(configMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+          if (gConfig.blynkSyncPending) {
+            needSync = true;
+            syncMode = gConfig.scanMode;
+            syncThr  = gConfig.alertThresholdPct;
+            gConfig.blynkSyncPending = false;
+          }
+          xSemaphoreGive(configMutex);
+        }
+        if (needSync) {
+          Blynk.virtualWrite(VPIN_SCAN_MODE, syncMode);
+          Blynk.virtualWrite(VPIN_ALERT_THRESHOLD, syncThr);
+        }
       }
       if (mqttClient.connected()) {
         mqttClient.loop();
@@ -641,7 +660,6 @@ void alertHardwareTask(void *pvParameters) {
     if (ENABLE_SWITCH_SLEEP && digitalRead(PIN_POWER_SWITCH) == LOW) {
       vTaskDelay(pdMS_TO_TICKS(150)); // Debounce switch
       if (digitalRead(PIN_POWER_SWITCH) == LOW) {
-        // Suspend other tasks cleanly before sleeping (Modul 2: Task Management)
         if (hRfScannerTask) vTaskSuspend(hRfScannerTask);
         enterGatewayDeepSleep(false);
       }
@@ -658,13 +676,10 @@ void alertHardwareTask(void *pvParameters) {
     if (modeBtnState == LOW && lastModeBtnState == HIGH && (millis() - lastDebounceMs) > 250) {
       lastDebounceMs = millis();
       uint8_t nextMode = (cfg.scanMode + 1) % 3;
-      setScanMode(nextMode);
-      if (Blynk.connected()) {
-        Blynk.virtualWrite(VPIN_SCAN_MODE, nextMode);
-      }
+      setScanMode(nextMode, true);
     }
     lastModeBtnState = modeBtnState;
-
+    
     // 4. Drive status LEDs & buzzer based on live interference state
     bool r2Online = snap.room2Valid && ((millis() - snap.room2LastSeenMs) < REMOTE_OFFLINE_TIMEOUT_MS);
     bool anyAlert = (snap.room1Valid && snap.room1.interferenceFlag) ||

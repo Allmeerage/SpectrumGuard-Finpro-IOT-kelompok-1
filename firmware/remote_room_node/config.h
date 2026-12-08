@@ -10,7 +10,7 @@
 
 // Target Wi-Fi SSID whose strength you want to measure in this room.
 // Leave as "" to automatically track the strongest visible 2.4 GHz AP.
-#define TARGET_WIFI_SSID          "YourWiFiSSID"
+#define TARGET_WIFI_SSID          "MARCEL 2"
 
 // ============================================================================
 // Hardware Pin Mapping (ESP32-WROOM-32 DevKit)
